@@ -1,0 +1,840 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Sol's RNG Expanded Dashboard</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;800&display=swap" rel="stylesheet">
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, doc, setDoc, onSnapshot } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+        import { setLogLevel } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+        setLogLevel('Debug'); // Enable debug logging
+
+        // --- GLOBAL FIREBASE/GAME VARIABLES ---
+        let db;
+        let auth;
+        let userId = 'loading'; 
+        let isAuthReady = false;
+
+        let gameStats = {
+            rebirths: 0,
+            rebirthTrackerRolls: 0, // Tracks rolls of the REBIRTH_TRACKER_TIER
+            luckMultiplier: 1.0,
+            rollCooldownMs: 1000,
+            // New upgrade stats
+            luckUpgradeLevel: 0,
+            speedUpgradeLevel: 0,
+            luckUpgradeCost: 0, // Calculated dynamically
+            speedUpgradeCost: 0, // Calculated dynamically
+        };
+
+        let lastRarity = ''; 
+        let isRolling = false; 
+        let imageGenerationQueue = []; 
+        let isGeneratingImage = false;
+        let isQuotaExceeded = false; 
+
+        // --- GAME CONSTANTS ---
+        const REBIRTH_REQUIREMENT = 10; 
+        const REBIRTH_TRACKER_TIER = 'Mythic'; // The tier needed to track for rebirth
+        const REBIRTH_STREAK_TIER = 'Divine'; // The tier needed for the SECRET streak
+        const LUCK_PER_REBIRTH = 0.15; // +15% luck per rebirth
+        const RARITY_NAMES_FOR_ROLL = ['Common', 'Uncommon', 'Rare', 'Epic', 'Legendary', 'Mythic', 'Exotic', 'Celestial', 'Insane', 'Divine']; 
+        
+        // --- UPGRADE CONSTANTS ---
+        const BASE_LUCK_UPGRADE_COST = 5; 
+        const LUCK_UPGRADE_BOOST = 0.05; // +5% flat luck per upgrade
+        const BASE_SPEED_UPGRADE_COST = 10; 
+        const SPEED_UPGRADE_BOOST_FACTOR = 0.95; // Reduces cooldown by 5% per level (0.95^level)
+
+
+        // Global variables provided by the environment
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+        const firebaseConfig = JSON.parse(typeof __firebase_config !== 'undefined' ? __firebase_config : '{}');
+        const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+        const apiKey = typeof __api_key !== 'undefined' ? __api_key : ''; 
+
+        // --- GEMINI API CONSTANTS (Using direct fetch) ---
+        const GEMINI_IMAGE_MODEL = 'gemini-2.5-flash-image-preview';
+        const GEMINI_API_URL = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_IMAGE_MODEL}:generateContent?key=${apiKey}`;
+
+        // DOM Elements
+        const $display = document.getElementById('trait-display');
+        const $rarityName = document.getElementById('rarity-name');
+        const $rarityDesc = document.getElementById('rarity-desc');
+        const $auraImage = document.getElementById('aura-image');
+        const $message = document.getElementById('message');
+        const $rollButton = document.getElementById('roll-button');
+        const $rebirthButton = document.getElementById('rebirth-button');
+        const $rebirthCount = document.getElementById('rebirth-count');
+        const $luckDisplay = document.getElementById('luck-display');
+        const $speedDisplay = document.getElementById('speed-display');
+        const $progressDisplay = document.getElementById('progress-display');
+        const $userIdDisplay = document.getElementById('user-id-display');
+        
+        // New Upgrade DOM Elements
+        const $luckLevel = document.getElementById('luck-level');
+        const $luckCost = document.getElementById('luck-cost');
+        const $upgradeLuckButton = document.getElementById('upgrade-luck-button');
+        const $speedLevel = document.getElementById('speed-level');
+        const $speedCost = document.getElementById('speed-cost');
+        const $upgradeSpeedButton = document.getElementById('upgrade-speed-button');
+        
+        // --- Sol's RNG-like Rarity Definitions (Expanded List) ---
+        const BASE_AURA_CHANCES = { 
+            'Common': 50.0, 
+            'Uncommon': 30.0, 
+            'Rare': 10.0, 
+            'Epic': 5.0, 
+            'Legendary': 2.5, 
+            'Mythic': 1.5,
+            'Exotic': 0.5,
+            'Celestial': 0.3,
+            'Insane': 0.19,
+            'Divine': 0.005
+        };
+
+        const AURA_DEFINITIONS = {
+            'Common': { name: 'Common', desc: 'The soft whisper of light.', classes: 'text-gray-300 border-gray-600 bg-gray-700 shadow-md', color: 'gray' },
+            'Uncommon': { name: 'Uncommon', desc: 'Slightly visible. A step above the mundane.', classes: 'text-green-400 border-green-700 bg-green-900/50 shadow-lg shadow-green-700/50', color: 'green' },
+            'Rare': { name: 'Rare', desc: 'A distinct color. Proves dedication to rolling.', classes: 'text-blue-400 border-blue-600 bg-blue-900/70 shadow-xl shadow-blue-600/50', color: 'blue' },
+            'Epic': { name: 'Epic', desc: 'A swirling vortex. Commitment is key.', classes: 'text-purple-400 border-purple-600 bg-purple-900/70 shadow-xl shadow-purple-600/50', color: 'purple' },
+            'Legendary': { name: 'Legendary', desc: 'The golden light of legends.', classes: 'text-yellow-400 border-yellow-600 bg-yellow-900/70 shadow-2xl shadow-yellow-600/50', color: 'gold' },
+            'Mythic': { name: 'MYTHIC', desc: 'An intense, focused red singularity.', classes: 'text-red-400 border-red-600 bg-red-900/70 shadow-2xl shadow-red-600/50', color: 'red' },
+            'Exotic': { name: 'EXOTIC', desc: 'Electric Cyan. Extremely rare find.', classes: 'text-cyan-400 border-cyan-600 bg-cyan-900/70 shadow-2xl shadow-cyan-600/50', color: 'cyan' },
+            'Celestial': { name: 'CELESTIAL', desc: 'A faint glow from the cosmos.', classes: 'text-sky-300 border-sky-500 bg-sky-900/70 shadow-2xl shadow-sky-500/70', color: 'sky blue' },
+            'Insane': { name: 'INSANE', desc: 'Crimson Power. True elite luck.', classes: 'text-rose-400 border-rose-600 bg-rose-900/70 shadow-2xl shadow-rose-600/50 insane-style', color: 'dark red' },
+            'Divine': { name: 'DIVINE', desc: 'Purity and Perfection. Near impossible.', classes: 'text-fuchsia-300 border-fuchsia-500 bg-fuchsia-900/70 shadow-2xl shadow-fuchsia-500/70 divine-style', color: 'fuchsia' },
+            'Secret': { name: 'SOLAR GEM (STREAK)', desc: 'THE COSMIC PRIZE! Requires a streak of Divine rolls.', classes: 'text-pink-300 border-pink-500 secret-style shadow-2xl', color: 'pink' }
+        };
+
+        // --- UTILITY: Cost Calculation ---
+        function calculateUpgradeCost(currentLevel, baseCost) {
+            // Steep cost formula: BASE_COST + (Level^2 * 5)
+            // This ensures costs scale quickly using R-T (Rebirths) as currency
+            const newCost = baseCost + (Math.pow(currentLevel + 1, 2) * 5); 
+            return Math.max(baseCost, Math.floor(newCost));
+        }
+
+        // --- UTILITY: Fetch with Exponential Backoff ---
+        async function fetchWithRetry(url, options, maxRetries = 5, delay = 1000) {
+            for (let i = 0; i < maxRetries; i++) {
+                try {
+                    const response = await fetch(url, options);
+                    if (!response.ok) {
+                        // Check for Quota Exceeded error (Status 429)
+                        if (response.status === 429) {
+                            const errorBody = await response.text();
+                            // Check if the body contains known quota messages
+                            if (errorBody.includes('Quota exceeded')) {
+                                throw new Error(`API_QUOTA_EXCEEDED: ${errorBody}`);
+                            }
+                            
+                            if (i < maxRetries - 1) {
+                                await new Promise(resolve => setTimeout(resolve, delay));
+                                delay *= 2; 
+                                continue;
+                            }
+                        }
+                        const errorBody = await response.text();
+                        throw new Error(`API Error ${response.status}: ${errorBody}`);
+                    }
+                    return response.json();
+                } catch (error) {
+                    if (error.message.startsWith('API_QUOTA_EXCEEDED')) {
+                        // Re-throw quota error immediately to be caught by the caller
+                        throw error;
+                    }
+                    if (i === maxRetries - 1) {
+                        throw error;
+                    }
+                    await new Promise(resolve => setTimeout(resolve, delay));
+                    delay *= 2; 
+                }
+            }
+        }
+
+
+        // --- FIREBASE INITIALIZATION AND AUTH ---
+        if (Object.keys(firebaseConfig).length > 0) {
+            const app = initializeApp(firebaseConfig);
+            db = getFirestore(app);
+            auth = getAuth(app);
+            
+            if (initialAuthToken) {
+                signInWithCustomToken(auth, initialAuthToken)
+                    .catch(e => { console.error("Custom token sign-in failed, signing in anonymously:", e); signInAnonymously(auth); });
+            } else {
+                signInAnonymously(auth).catch(e => console.error("Anonymous sign-in failed:", e));
+            }
+        } else {
+            console.error("Firebase config is missing. Game state will not be persistent.");
+        }
+
+        // Auth State Listener
+        onAuthStateChanged(auth, (user) => {
+            if (user) {
+                userId = user.uid;
+                $userIdDisplay.textContent = `User ID: ${userId}`;
+                isAuthReady = true;
+                if (db) {
+                    subscribeToGameData();
+                } else {
+                    updateUI(false);
+                }
+            } else {
+                isAuthReady = true;
+                updateUI(false);
+            }
+        });
+
+        // --- FIREBASE DATA HANDLING ---
+
+        function getGameDataRef() {
+            if (!db || !userId) return null;
+            return doc(db, `artifacts/${appId}/users/${userId}/gameData/solsRngStats`);
+        }
+
+        function subscribeToGameData() {
+            const dataRef = getGameDataRef();
+            if (!dataRef) return;
+
+            onSnapshot(dataRef, (docSnap) => {
+                if (docSnap.exists()) {
+                    const data = docSnap.data();
+                    gameStats.rebirths = data.rebirths || 0;
+                    gameStats.rebirthTrackerRolls = data.rebirthTrackerRolls || data.mythicRollsToRebirth || 0; 
+                    gameStats.luckUpgradeLevel = data.luckUpgradeLevel || 0; // Load new stat
+                    gameStats.speedUpgradeLevel = data.speedUpgradeLevel || 0; // Load new stat
+                } else {
+                    setDoc(dataRef, { 
+                        rebirths: 0, 
+                        rebirthTrackerRolls: 0, 
+                        luckUpgradeLevel: 0, // Set default
+                        speedUpgradeLevel: 0, // Set default
+                        lastUpdate: new Date() 
+                    }, { merge: true });
+                }
+                applyBoosts();
+                updateUI(true);
+            }, (error) => {
+                console.error("Firestore snapshot error:", error);
+                updateUI(false); 
+            });
+        }
+        
+        async function saveStats() {
+            if (!isAuthReady || !db) return;
+            const dataRef = getGameDataRef();
+            if (!dataRef) return;
+            
+            try {
+                await setDoc(dataRef, {
+                    rebirths: gameStats.rebirths,
+                    rebirthTrackerRolls: gameStats.rebirthTrackerRolls,
+                    luckUpgradeLevel: gameStats.luckUpgradeLevel, // Save new stat
+                    speedUpgradeLevel: gameStats.speedUpgradeLevel, // Save new stat
+                    lastUpdate: new Date()
+                }, { merge: true });
+            } catch (e) {
+                console.error("Error saving document:", e);
+            }
+        }
+        
+        // --- BOOST LOGIC & UI ---
+        
+        function applyBoosts() {
+            // 1. Luck Boost from Rebirths
+            const luckFactorRebirths = 1 + (gameStats.rebirths * LUCK_PER_REBIRTH); 
+            
+            // 2. Luck Boost from Upgrades (flat addition)
+            const luckFactorUpgrades = (gameStats.luckUpgradeLevel * LUCK_UPGRADE_BOOST);
+            
+            // Total Luck Multiplier (R-T boost + Upgrade boost)
+            gameStats.luckMultiplier = parseFloat((luckFactorRebirths + luckFactorUpgrades).toFixed(2));
+            
+            // 3. Speed Boost from Upgrades (base cooldown reduction)
+            const speedFactorUpgrades = Math.pow(SPEED_UPGRADE_BOOST_FACTOR, gameStats.speedUpgradeLevel); // 0.95^Level
+            let baseCooldown = 1000 * speedFactorUpgrades;
+            
+            // 4. Apply total Luck Multiplier to speed (Luck also makes you roll faster)
+            gameStats.rollCooldownMs = Math.max(100, baseCooldown / gameStats.luckMultiplier); // Minimum 100ms cooldown
+            
+            // Update Costs (recalculated every time to ensure consistency)
+            gameStats.luckUpgradeCost = calculateUpgradeCost(gameStats.luckUpgradeLevel, BASE_LUCK_UPGRADE_COST);
+            gameStats.speedUpgradeCost = calculateUpgradeCost(gameStats.speedUpgradeLevel, BASE_SPEED_UPGRADE_COST);
+
+            updateUI(true);
+        }
+        
+        function updateUI(isPersistent) {
+            // Core Stats
+            $rebirthCount.textContent = gameStats.rebirths;
+            $luckDisplay.textContent = `${(gameStats.luckMultiplier * 100).toFixed(0)}%`;
+            $speedDisplay.textContent = `${(1000 / gameStats.rollCooldownMs).toFixed(1)}x`;
+
+            // Rebirth Button Logic
+            const rebirthEnabled = gameStats.rebirthTrackerRolls >= REBIRTH_REQUIREMENT;
+            $rebirthButton.disabled = !rebirthEnabled;
+            $rebirthButton.classList.toggle('bg-red-600', rebirthEnabled);
+            $rebirthButton.classList.toggle('hover:bg-red-500', rebirthEnabled);
+            $rebirthButton.classList.toggle('bg-gray-600', !rebirthEnabled);
+            $rebirthButton.classList.toggle('hover:bg-gray-500', !rebirthEnabled);
+            
+            $progressDisplay.innerHTML = `**${REBIRTH_TRACKER_TIER.toUpperCase()}** rolls needed for REBIRTH: <strong>${gameStats.rebirthTrackerRolls} / ${REBIRTH_REQUIREMENT}</strong>`;
+            
+            // Upgrade UI Updates
+            $luckLevel.textContent = gameStats.luckUpgradeLevel;
+            $luckCost.textContent = gameStats.luckUpgradeCost;
+            $speedLevel.textContent = gameStats.speedUpgradeLevel;
+            $speedCost.textContent = gameStats.speedUpgradeCost;
+            
+            const canAffordLuck = gameStats.rebirths >= gameStats.luckUpgradeCost;
+            $upgradeLuckButton.disabled = !canAffordLuck;
+            $upgradeLuckButton.classList.toggle('bg-purple-600', canAffordLuck);
+            $upgradeLuckButton.classList.toggle('hover:bg-purple-500', canAffordLuck);
+            $upgradeLuckButton.classList.toggle('bg-gray-600', !canAffordLuck);
+
+            const canAffordSpeed = gameStats.rebirths >= gameStats.speedUpgradeCost;
+            $upgradeSpeedButton.disabled = !canAffordSpeed;
+            $upgradeSpeedButton.classList.toggle('bg-teal-600', canAffordSpeed);
+            $upgradeSpeedButton.classList.toggle('hover:bg-teal-500', canAffordSpeed);
+            $upgradeSpeedButton.classList.toggle('bg-gray-600', !canAffordSpeed);
+
+            // Message Handling (including quota)
+            if (isQuotaExceeded) {
+                $message.textContent = "Quota Exceeded. Image generation is temporarily disabled. Please wait a few minutes and try rolling again.";
+            } else if (!isPersistent && Object.keys(firebaseConfig).length > 0) {
+                $message.textContent = "Warning: Game state not fully loaded. Persistence may be disabled.";
+            }
+        }
+        
+        // --- UPGRADE SYSTEM CORE ---
+        function upgrade(type) {
+            let levelStat, costStat, boostMsg;
+
+            if (type === 'luck') {
+                levelStat = 'luckUpgradeLevel';
+                costStat = 'luckUpgradeCost';
+                boostMsg = `Total Luck Multiplier is now ${(gameStats.luckMultiplier * 100).toFixed(0)}%!`;
+            } else if (type === 'speed') {
+                levelStat = 'speedUpgradeLevel';
+                costStat = 'speedUpgradeCost';
+                boostMsg = `Total Roll Speed is now ${(1000 / gameStats.rollCooldownMs).toFixed(1)}x!`;
+            } else {
+                return;
+            }
+
+            const cost = gameStats[costStat];
+            
+            if (gameStats.rebirths < cost) {
+                $message.textContent = `Need ${cost} R-T to upgrade ${type.toUpperCase()}. You only have ${gameStats.rebirths} R-T.`;
+                return;
+            }
+
+            // Perform upgrade
+            gameStats.rebirths -= cost;
+            gameStats[levelStat] += 1;
+            
+            // Recalculate boosts and costs, then save
+            applyBoosts(); 
+            saveStats();
+            
+            $message.textContent = `${type.toUpperCase()} UPGRADE successful! New level: Lvl ${gameStats[levelStat]}. ${boostMsg}`;
+        }
+
+
+        // --- CORE GAME LOGIC ---
+
+        function getWeightedChances() {
+            const luck = gameStats.luckMultiplier;
+            const chances = { ...BASE_AURA_CHANCES }; 
+            const tiersToBoost = RARITY_NAMES_FOR_ROLL.slice(1); // All except Common
+            let totalBoostApplied = 0;
+
+            for (const tier of tiersToBoost) {
+                const boostedChance = chances[tier] * luck;
+                const boostAmount = boostedChance - chances[tier];
+                totalBoostApplied += boostAmount;
+                chances[tier] = boostedChance;
+            }
+
+            chances.Common = Math.max(5.0, chances.Common - totalBoostApplied); // Ensure Common is at least 5%
+            
+            // Normalize chances to ensure the total is exactly 100 (important for floating point math)
+            const currentTotal = Object.values(chances).reduce((sum, val) => sum + val, 0);
+            const factor = 100 / currentTotal;
+            
+            for (const key in chances) {
+                chances[key] *= factor;
+            }
+
+            return chances;
+        }
+
+        function rollRarity() {
+            const chances = getWeightedChances();
+            const roll = Math.random() * 100;
+            let cumulativeChance = 0;
+
+            for (const name of RARITY_NAMES_FOR_ROLL) {
+                cumulativeChance += chances[name];
+                if (roll < cumulativeChance) {
+                    return name;
+                }
+            }
+            return 'Common'; 
+        }
+        
+        function rollTrait() {
+            if (isRolling) {
+                $message.textContent = `Cooldown: ${(gameStats.rollCooldownMs / 1000).toFixed(1)}s left.`;
+                return;
+            }
+            if (isQuotaExceeded) {
+                 $message.textContent = "Quota Exceeded. Please try rolling again in a few minutes.";
+            }
+
+
+            isRolling = true;
+            $rollButton.disabled = true;
+            $rollButton.textContent = 'ROLLING...';
+            $auraImage.src = 'https://placehold.co/200x200/22d3ee/ffffff?text=Rolling...'; 
+            $auraImage.classList.add('animate-pulse');
+
+            const resultRarity = rollRarity();
+            let currentRarity = resultRarity;
+            let message = 'You rolled a new trait!';
+
+            if (resultRarity === REBIRTH_STREAK_TIER) { // Divine
+                if (lastRarity === REBIRTH_STREAK_TIER) {
+                    currentRarity = 'Secret';
+                    message = `⭐ SOLAR GEM (STREAK) UNLOCKED! You found a true secret!`;
+                } else {
+                    message = `${REBIRTH_STREAK_TIER.toUpperCase()} Trait! Streak is 1. Roll again immediately for the SECRET!`;
+                }
+            } else {
+                if (lastRarity === REBIRTH_STREAK_TIER) {
+                    message = `Streak lost! You were close to the SOLAR GEM. Rolled: ${currentRarity}.`;
+                } else {
+                    message = `Rolled: ${currentRarity}.`;
+                }
+            }
+            
+            if (resultRarity === REBIRTH_TRACKER_TIER) { // Mythic
+                gameStats.rebirthTrackerRolls += 1;
+                saveStats();
+                message += ` [${gameStats.rebirthTrackerRolls} / ${REBIRTH_REQUIREMENT} Mythic rolls for Rebirth]`;
+            }
+
+            const auraData = AURA_DEFINITIONS[currentRarity];
+            
+            imageGenerationQueue.push({ rarity: currentRarity, auraData: auraData, message: message });
+            processImageGenerationQueue();
+
+            lastRarity = currentRarity === 'Secret' ? REBIRTH_STREAK_TIER : currentRarity; 
+
+            setTimeout(() => {
+                isRolling = false;
+                $rollButton.disabled = false;
+                $rollButton.textContent = 'ROLL TRAIT';
+                updateUI(true);
+            }, gameStats.rollCooldownMs);
+        }
+
+        async function generateImage(prompt) {
+            
+            const payload = {
+                contents: [{ parts: [{ text: prompt }] }],
+                generationConfig: {
+                    responseModalities: ['TEXT', 'IMAGE']
+                },
+            };
+
+            const responseJson = await fetchWithRetry(GEMINI_API_URL, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload)
+            });
+
+            const candidate = responseJson?.candidates?.[0];
+            const imagePart = candidate?.content?.parts?.find(p => 
+                p.inlineData && p.inlineData.mimeType?.startsWith('image/')
+            );
+            
+            if (imagePart) {
+                return `data:${imagePart.inlineData.mimeType};base64,${imagePart.inlineData.data}`; 
+            } else {
+                throw new Error("Image part not found in Gemini response.");
+            }
+        }
+
+        async function processImageGenerationQueue() {
+            if (isGeneratingImage || imageGenerationQueue.length === 0) {
+                return;
+            }
+
+            const { rarity, auraData, message } = imageGenerationQueue.shift();
+            updateAuraDisplay(rarity, auraData, false);
+
+            if (isQuotaExceeded) {
+                $auraImage.src = `https://placehold.co/200x200/800000/ffffff?text=Quota+Wait`;
+                $auraImage.classList.remove('animate-pulse');
+                $rarityName.textContent = auraData.name.toUpperCase();
+                $rarityDesc.textContent = auraData.desc;
+                $message.textContent = message + " [Image Gen Paused: Quota Exceeded. Try again later.]";
+                return; 
+            }
+            
+            isGeneratingImage = true;
+
+            try {
+                const prompt = rarity === 'Secret'
+                    ? `Generate an abstract, glowing, Sol's RNG-style trait/aura representing the 'SOLAR GEM'. The aura should be primarily pink and gold, highly complex, and visually stunning.`
+                    : `Generate an abstract, glowing, Sol's RNG-style trait/aura representing the rarity '${auraData.name}'. The aura should be primarily ${auraData.color} in color, with ethereal and cosmic qualities. Focus on a simple, vibrant shape.`;
+                
+                const imageUrl = await generateImage(prompt);
+
+                $auraImage.src = imageUrl;
+                $auraImage.classList.remove('animate-pulse');
+            } catch (error) {
+                console.error("Image API Error:", error);
+                
+                if (error.message.startsWith('API_QUOTA_EXCEEDED')) {
+                    isQuotaExceeded = true; 
+                    $auraImage.src = `https://placehold.co/200x200/800000/ffffff?text=Quota+Exceeded`;
+                    $message.textContent = message + " [Image Gen Failed: Quota Exceeded. Try again later.]";
+                    updateUI(true); // Update UI to show the message
+                } else {
+                    $auraImage.src = `https://placehold.co/200x200/FF0000/ffffff?text=AI+ERROR`; 
+                    $message.textContent = message + " [Image Gen Failed: API Error]";
+                }
+                $auraImage.classList.remove('animate-pulse');
+                
+            } finally {
+                $rarityName.textContent = auraData.name.toUpperCase();
+                $rarityDesc.textContent = auraData.desc;
+                // Only update $message if not an error message was set above
+                if (!$message.textContent.includes('Image Gen Failed')) {
+                     $message.textContent = message;
+                }
+
+                const nameColorClass = auraData.classes.split(' ').find(cls => cls.startsWith('text-'));
+                if(nameColorClass) {
+                    $rarityName.className = 'text-3xl font-bold mb-2 transition-colors duration-500';
+                    $rarityName.classList.add(nameColorClass);
+                    
+                    $rarityDesc.className = 'italic text-sm transition-colors duration-500';
+                    $rarityDesc.classList.add(rarity === 'Secret' ? 'text-gray-200' : 'text-gray-400');
+                }
+                isGeneratingImage = false;
+                processImageGenerationQueue(); 
+            }
+        }
+
+        function updateAuraDisplay(currentRarity, auraData, updateImage = true) {
+            // List of all possible color/shadow classes to remove
+            const allRarityClasses = [
+                'text-gray-300', 'border-gray-600', 'bg-gray-700', 'shadow-md',
+                'text-green-400', 'border-green-700', 'bg-green-900/50', 'shadow-lg', 'shadow-green-700/50',
+                'text-blue-400', 'border-blue-600', 'bg-blue-900/70', 'shadow-xl', 'shadow-blue-600/50',
+                'text-purple-400', 'border-purple-600', 'bg-purple-900/70', 'shadow-xl', 'shadow-purple-600/50',
+                'text-yellow-400', 'border-yellow-600', 'bg-yellow-900/70', 'shadow-2xl', 'shadow-yellow-600/50',
+                'text-red-400', 'border-red-600', 'bg-red-900/70', 'shadow-2xl', 'shadow-red-600/50',
+                'text-cyan-400', 'border-cyan-600', 'bg-cyan-900/70', 'shadow-2xl', 'shadow-cyan-600/50',
+                'text-sky-300', 'border-sky-500', 'bg-sky-900/70', 'shadow-2xl', 'shadow-sky-500/70',
+                'text-rose-400', 'border-rose-600', 'bg-rose-900/70', 'shadow-2xl', 'shadow-rose-600/50', 'insane-style',
+                'text-fuchsia-300', 'border-fuchsia-500', 'bg-fuchsia-900/70', 'shadow-2xl', 'shadow-fuchsia-500/70', 'divine-style',
+                'text-pink-300', 'border-pink-500', 'secret-style'
+            ];
+            
+            allRarityClasses.forEach(cls => $display.classList.remove(cls));
+            auraData.classes.split(' ').forEach(cls => $display.classList.add(cls));
+
+            if (updateImage) {
+                 $auraImage.src = 'https://placehold.co/200x200/22d3ee/ffffff?text=Loading...'; 
+                 $auraImage.classList.add('animate-pulse');
+            }
+        }
+        
+        function rebirth() {
+            if (gameStats.rebirthTrackerRolls < REBIRTH_REQUIREMENT) {
+                $message.textContent = `You need ${REBIRTH_REQUIREMENT - gameStats.rebirthTrackerRolls} more ${REBIRTH_TRACKER_TIER.toUpperCase()} traits to Rebirth!`;
+                return;
+            }
+            
+            gameStats.rebirths += 1;
+            gameStats.rebirthTrackerRolls = 0; 
+            lastRarity = ''; 
+            
+            applyBoosts(); 
+            saveStats(); 
+            
+            $message.textContent = `REBIRTH COMPLETE! You are now R-T ${gameStats.rebirths}. Luck and Speed Boosted!`;
+            updateAuraDisplay('Secret', AURA_DEFINITIONS['Secret']);
+            imageGenerationQueue.push({ rarity: 'Secret', auraData: AURA_DEFINITIONS['Secret'], message: $message.textContent });
+            processImageGenerationQueue();
+            
+            setTimeout(() => {
+                isRolling = false;
+                $rollButton.disabled = false;
+                $rollButton.textContent = 'ROLL TRAIT';
+            }, 500);
+        }
+
+        // --- Rarity Key Generation and Initial Image Loading ---
+        
+        function generateRarityKey() {
+            const rarityKeyList = document.getElementById('rarity-key-list');
+            if (!rarityKeyList) return;
+            
+            const keyHtml = Object.keys(AURA_DEFINITIONS).map(rarity => {
+                const auraData = AURA_DEFINITIONS[rarity];
+                const displayRarity = rarity.charAt(0).toUpperCase() + rarity.slice(1);
+                const baseChance = BASE_AURA_CHANCES[rarity];
+                let chanceText;
+
+                if (rarity === 'Secret') {
+                     chanceText = ` (Streak of ${REBIRTH_STREAK_TIER.toUpperCase()})`;
+                } else {
+                    chanceText = ` (1/${(100 / baseChance).toFixed(0).replace(/\.0+$/, '')})`;
+                    if(baseChance < 0.1) {
+                         chanceText = ` (1/${(100 / baseChance).toLocaleString('en-US')})`;
+                    }
+                }
+
+                const colorClass = auraData.classes.split(' ').find(cls => cls.startsWith('text-'));
+                
+                return `
+                    <div class="flex items-center space-x-3">
+                        <img id="key-${rarity.toLowerCase()}-image" src="https://placehold.co/32x32/1F2937/ffffff?text=Load" 
+                            alt="${rarity} preview" class="w-8 h-8 rounded-full object-cover border-2 border-gray-600 shadow-md">
+                        <span class="${colorClass || 'text-white'} font-semibold text-xs">${displayRarity.toUpperCase()} ${chanceText}</span>
+                    </div>
+                `;
+            }).join('');
+            
+            rarityKeyList.innerHTML = keyHtml;
+        }
+
+        async function loadKeyImages() {
+            const allRarities = Object.keys(AURA_DEFINITIONS);
+
+            // Do not attempt to load key images if quota is exceeded
+            if (isQuotaExceeded) {
+                 allRarities.forEach(rarity => {
+                    const keyElement = document.getElementById(`key-${rarity.toLowerCase()}-image`);
+                    if (keyElement) {
+                         keyElement.src = 'https://placehold.co/32x32/800000/ffffff?text=Q!';
+                    }
+                 });
+                 return;
+            }
+
+            for (const rarity of allRarities) {
+                const auraData = AURA_DEFINITIONS[rarity];
+                const keyElement = document.getElementById(`key-${rarity.toLowerCase()}-image`);
+                
+                if (keyElement) { 
+                    const isSecret = rarity === 'Secret';
+                    const prompt = isSecret 
+                        ? `Generate a small, distinct, cosmic, highly complex abstract aura representing the 'SOLAR GEM'. The aura should be primarily pink and gold in color, extremely radiant and beautiful for a small thumbnail.`
+                        : `Generate a small, distinct abstract aura representing the rarity '${auraData.name}'. The aura should be primarily ${auraData.color} in color. Keep it simple, cosmic, and iconic for a small thumbnail.`;
+                    
+                    try {
+                        const imageUrl = await generateImage(prompt);
+                        keyElement.src = imageUrl;
+                    } catch (error) {
+                        if (error.message.startsWith('API_QUOTA_EXCEEDED')) {
+                            isQuotaExceeded = true;
+                            keyElement.src = 'https://placehold.co/32x32/800000/ffffff?text=Q!';
+                            updateUI(true); // Update UI to show the message
+                            break; // Stop loading rest of the images
+                        } else {
+                            keyElement.src = 'https://placehold.co/32x32/FF0000/ffffff?text=Err';
+                        }
+                    }
+                }
+            }
+        }
+
+
+        // Initial setup on load
+        window.onload = function() {
+            $rollButton.addEventListener('click', rollTrait);
+            $rebirthButton.addEventListener('click', rebirth);
+            
+            // New listeners for upgrades
+            document.getElementById('upgrade-luck-button').addEventListener('click', () => upgrade('luck'));
+            document.getElementById('upgrade-speed-button').addEventListener('click', () => upgrade('speed'));
+            
+            generateRarityKey();
+            
+            updateAuraDisplay('Common', AURA_DEFINITIONS['Common']);
+            imageGenerationQueue.push({ rarity: 'Common', auraData: AURA_DEFINITIONS['Common'], message: "Welcome to the RNG Sim. Roll to find your first trait!" });
+            processImageGenerationQueue();
+            
+            loadKeyImages();
+        };
+    </script>
+    
+    
+
+<style>
+        :root {
+            font-family: 'Inter', sans-serif;
+        }
+        .aura-box {
+            min-height: 250px;
+            transition: all 0.5s cubic-bezier(0.175, 0.885, 0.32, 1.275);
+            border-radius: 1.5rem; /* rounded-xl */
+        }
+        
+        /* Custom styles for the highest tiers */
+        .insane-style {
+            box-shadow: 0 0 10px rgba(244, 63, 94, 0.8), 0 0 20px rgba(244, 63, 94, 0.6), 0 0 40px rgba(244, 63, 94, 0.4);
+        }
+
+        .divine-style { 
+            background: linear-gradient(135deg, #A78BFA 0%, #FF00FF 100%); /* Violet to Magenta gradient */
+            box-shadow: 0 0 15px rgba(167, 139, 250, 0.9), 0 0 30px rgba(255, 0, 255, 0.6);
+        }
+
+        .secret-style {
+            background: linear-gradient(135deg, #FF69B4 0%, #8A2BE2 100%); /* Pink to Violet gradient */
+            box-shadow: 0 0 20px rgba(255, 105, 180, 0.9), 0 0 40px rgba(255, 105, 180, 0.6), 0 0 80px rgba(255, 105, 180, 0.3);
+            animation: pulse-secret 1.5s infinite alternate;
+        }
+        @keyframes pulse-secret {
+            from { transform: scale(1); opacity: 1; }
+            to { transform: scale(1.02); opacity: 0.95; }
+        }
+        
+        .roll-button-style {
+            background-image: linear-gradient(135deg, #4F46E5 0%, #8B5CF6 100%);
+        }
+        .roll-button-style:hover {
+            background-image: linear-gradient(135deg, #6366F1 0%, #A78BFA 100%);
+        }
+        
+        /* Mobile layout fixes */
+        .aura-key-container {
+            order: 1; 
+        }
+        @media (min-width: 640px) { 
+            .aura-key-container {
+                order: 2; 
+            }
+            .main-content {
+                order: 1; 
+            }
+        }
+    </style>
+</head>
+<body class="bg-gray-900 text-white flex items-center justify-center min-h-screen p-4">
+
+    <div class="w-full max-w-4xl bg-gray-800 p-8 rounded-xl shadow-2xl">
+        <h1 class="text-4xl font-extrabold text-center mb-4 text-indigo-400">Sol's RNG Expanded Simulator</h1>
+        <p id="user-id-display" class="text-center text-xs text-gray-500 mb-4 truncate">Loading User ID...</p>
+        
+        <img src="https://placehold.co/150x150/10B981/ffffff?text=RNG+Core" 
+             alt="RNG Core Image - The source of the Aura Generator" 
+             class="w-36 h-36 mx-auto mb-6 rounded-full border-4 border-indigo-400 shadow-xl shadow-indigo-700/50 object-cover">
+        
+        <div class="flex justify-around items-center bg-gray-700/50 p-3 rounded-lg mb-6 text-sm font-semibold border border-gray-700">
+            <div class="text-center">
+                <span class="text-lg text-yellow-400" id="rebirth-count">0</span>
+                <p class="text-gray-400">Rebirths (R-T)</p>
+            </div>
+            <div class="h-8 w-px bg-gray-600"></div>
+            <div class="text-center">
+                <span class="text-lg text-green-400" id="luck-display">100%</span>
+                <p class="text-gray-400">Luck Boost</p>
+            </div>
+            <div class="h-8 w-px bg-gray-600"></div>
+            <div class="text-center">
+                <span class="text-lg text-blue-400" id="speed-display">1.0x</span>
+                <p class="text-gray-400">Roll Speed</p>
+            </div>
+        </div>
+
+        <p id="message" class="text-center text-sm mb-4 h-6 text-gray-400">Welcome to the RNG Sim. Roll to find your first trait!</p>
+        
+        <div class="grid grid-cols-1 sm:grid-cols-3 gap-6">
+
+            <div class="sm:col-span-2 main-content">
+                <div id="trait-display" class="aura-box flex flex-col items-center justify-center text-center p-8 border-4 border-gray-700
+                    bg-gray-900 shadow-inner mb-6">
+                    <img id="aura-image" src="https://placehold.co/200x200/4F46E5/ffffff?text=Trait+Loading" alt="Generated Aura" 
+                         class="w-48 h-48 rounded-full mb-4 object-cover border-4 border-transparent transition-all duration-500">
+                    <p id="rarity-name" class="text-3xl font-bold text-gray-500 mb-2 transition-colors duration-500">COMMON</p>
+                    <p id="rarity-desc" class="text-gray-400 italic text-sm transition-colors duration-500">The soft whisper of light.</p>
+                </div>
+                
+                <div id="progress-display" class="text-center text-sm text-yellow-400 mb-6">
+                    MYTHIC rolls needed for REBIRTH: <strong>0 / 10</strong>
+                </div>
+
+                <div class="space-y-4">
+                    <button id="roll-button" class="w-full py-4 px-6 rounded-xl font-bold text-lg text-white
+                        roll-button-style transition-all duration-300
+                        shadow-lg shadow-indigo-600/50 hover:shadow-xl hover:shadow-indigo-500/50
+                        transform active:scale-95">
+                        ROLL TRAIT
+                    </button>
+                    <button id="rebirth-button" class="w-full py-3 px-6 rounded-xl font-bold text-sm
+                        bg-gray-600 text-white transition-all duration-300
+                        shadow-lg shadow-gray-600/50 transform active:scale-95 disabled:opacity-75"
+                        disabled>
+                        REBIRTH (REQUIRES 10 MYTHIC ROLLS)
+                    </button>
+                </div>
+                
+                <!-- UPGRADE SECTION -->
+                <div class="mt-8 pt-6 border-t border-gray-700/50">
+                    <h2 class="text-2xl font-extrabold text-center mb-4 text-indigo-300">Upgrade Center (Cost in R-T)</h2>
+                    
+                    <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+                        <!-- Luck Upgrade -->
+                        <div class="bg-gray-700 p-4 rounded-xl border border-purple-800 shadow-lg shadow-purple-900/50">
+                            <h3 class="text-xl font-bold text-purple-400 mb-2 flex justify-between items-center">
+                                LUCK BOOST <span id="luck-level" class="text-sm font-semibold text-gray-300 bg-purple-900 px-2 py-1 rounded-full">Lvl 0</span>
+                            </h3>
+                            <p class="text-gray-400 text-sm mb-3">Increases chance multiplier by 5% per level.</p>
+                            <button id="upgrade-luck-button" class="w-full py-3 px-4 rounded-lg font-bold text-white transition-all duration-300 text-sm
+                                bg-purple-600 hover:bg-purple-500 transform active:scale-95 disabled:opacity-50">
+                                UPGRADE (Cost: <span id="luck-cost">5</span> R-T)
+                            </button>
+                        </div>
+
+                        <!-- Speed Upgrade -->
+                        <div class="bg-gray-700 p-4 rounded-xl border border-teal-800 shadow-lg shadow-teal-900/50">
+                            <h3 class="text-xl font-bold text-teal-400 mb-2 flex justify-between items-center">
+                                SPEED ROLL <span id="speed-level" class="text-sm font-semibold text-gray-300 bg-teal-900 px-2 py-1 rounded-full">Lvl 0</span>
+                            </h3>
+                            <p class="text-gray-400 text-sm mb-3">Reduces roll cooldown by 5% per level.</p>
+                            <button id="upgrade-speed-button" class="w-full py-3 px-4 rounded-lg font-bold text-white transition-all duration-300 text-sm
+                                bg-teal-600 hover:bg-teal-500 transform active:scale-95 disabled:opacity-50">
+                                UPGRADE (Cost: <span id="speed-cost">10</span> R-T)
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <div class="sm:col-span-1 aura-key-container">
+                <div class="bg-gray-700/50 p-4 rounded-xl h-full flex flex-col border border-gray-700">
+                    <h3 class="text-lg font-extrabold text-center mb-3 border-b border-gray-600 pb-2 text-indigo-300">Rarity Key (11 Tiers)</h3>
+                    <div class="space-y-3" id="rarity-key-list">
+                        <!-- Rarity key items generated by JS on load -->
+                    </div>
+                </div>
+            </div>
+        </div>
+
+    </div>
+</body>
+</html>
